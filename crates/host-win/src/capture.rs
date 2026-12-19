@@ -11,6 +11,7 @@
 //! - 记录 `SystemRelativeTime`（系统时钟）与本地 QPC 两套时间戳。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::cursor::CursorPainter;
@@ -34,6 +35,16 @@ use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDev
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 const D3D11_SDK_VERSION: u32 = 7;
+
+/// 有客户端处于「控制本机」模式时，宿主**停止**把光标合成进画面。
+///
+/// 为什么：控制模式下接收端自己画零延迟本地光标（跟手，不随编码/网络抖动）。
+/// 若宿主同时把系统光标画进视频，屏幕上会出现两个光标——视频里那个滞后
+/// 150~300ms 一直在"追赶"，观感就是光标晃动/卡顿（2026-12-17 用户实测）。
+/// 商用远控（ToDesk/Parsec）同样是在控制时隐藏远端光标、只画本地光标。
+///
+/// 由 `main.rs` 在收到 `hello-input` / `ctl-mode` / `stat.ctl` 时更新。
+pub static SUPPRESS_CURSOR: AtomicBool = AtomicBool::new(false);
 
 /// 采集统计：一次采集会话的实测结果。
 #[derive(Debug, Clone, Default)]
@@ -194,6 +205,25 @@ pub unsafe fn monitor_from_bounds(
     let cx = x + (width / 2) as i32;
     let cy = y + (height / 2) as i32;
     MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST)
+}
+
+/// 推进下一个发送槽位（绝对时间网格）。
+///
+/// 以「计划时刻 + 间隔」为基准，而不是「发送完成时刻 + 间隔」：
+/// 单帧处理耗时（回读 + 光标合成 + 送编码器）因此不会累积进节拍，
+/// 发送间隔保持恒定。光标是**发送前一刻**重画的，节拍恒定 = 光标匀速移动。
+///
+/// 落后超过一个间隔时重新对齐到 `now + slot`，**不追帧**——
+/// 追帧会产生一串极短间隔，本身就是新的抖动源。
+fn advance_due(due: Instant, now: Instant, slot: std::time::Duration) -> Instant {
+    let next = due + slot;
+    // 实际发送比计划晚得多时，若仍按网格走，下一次发送会紧跟其后
+    // （间隔短于 slot/2，即"追帧"），本身就是新的抖动源 → 重新对齐。
+    if next >= now + slot / 2 {
+        next
+    } else {
+        now + slot
+    }
 }
 
 /// 对指定显示器做一次采集探测：抓 N 秒，统计帧率与内容尺寸，并自检首帧亮度。
@@ -369,14 +399,30 @@ where
         // 帧率限速：采集频率（显示器刷新率）常高于编码目标帧率，
         // 不限速会让编码器按错误的时间基播放，画面节奏失真。
         let min_interval = if target_fps > 0 {
-            // 阈值必须留容差。60Hz 源 + 50ms（20fps）阈值太贴边：第 3 帧恰好落在
-            // 50.0ms，抖动一点点就判不过，只能等第 4 帧（66.7ms）→ 实测掉到 16.7fps。
-            // 打九折成 45ms，第 3 帧稳定通过，实际帧率回到 20fps。
-            std::time::Duration::from_micros(1_000_000 / target_fps as u64 * 9 / 10)
+            // **必须与 WebRTC 会话节拍器严格相等**（1/fps，不打任何折扣）。
+            //
+            // 历史包袱：这里曾打九折（30fps → 30ms），为的是让"相对限速"能稳定
+            // 放行 60Hz 源的第 3 帧。改用绝对时间网格后已无量化问题，九折反而有害：
+            // 采集以 33.2fps 生产，而会话节拍器以 30fps 消费，生产快 11% →
+            // 送帧队列长期满载 → 满时丢的是**最新帧** → 屏幕 fps 恒定 30，
+            // 但每帧"内容年龄"在 22~68ms 之间摆动（实测标准差 9.87ms），
+            // 表现为光标移动忽快忽慢（2026-12-17 实测定位）。
+            std::time::Duration::from_micros(1_000_000 / target_fps as u64)
         } else {
             std::time::Duration::from_micros(0)
         };
-        let mut last_push: Option<Instant> = None;
+        // 发送节拍改用**绝对时间网格**（2026-12-17 修复光标晃动）。
+        //
+        // 原实现用"距上次发送是否 ≥ min_interval"做相对限速，且真实帧记
+        // 「帧到达时刻」、保活帧记「发送完成时刻」，两套基准共用一个变量：
+        //   ① 保活帧一推进基准，紧随其后的真实帧就被判"间隔不足"而丢弃
+        //      （实测 4 秒内 186 张真实帧只发出 31 张）；
+        //   ② 源帧间隔（实测 21.5ms）与目标间隔（30ms）不成整数比，
+        //      相对限速会被量化成 43ms。
+        // 两者叠加 → 发送间隔在 4~220ms 乱跳（标准差 65%）。光标是"发送前一刻"
+        // 重画的，发送节奏不均 = 光标移动走走停停；且只在光标进入虚拟屏时可见
+        // （区域外 locate 返回 None，不画光标）。
+        let mut next_due: Option<Instant> = None;
         // 静止保活用的上一帧缓存（BGRA）。只有成功送出一帧后才有值。
         let mut last_bgra: Option<Vec<u8>> = None;
         // 自绘光标渲染器 + 合成缓冲（复用，避免每帧 8MB 分配）。
@@ -418,11 +464,10 @@ where
                         stats.content_width = content.Width as u32;
                         stats.content_height = content.Height as u32;
                     }
-                    // 限速：到点才送帧
-                    if let Some(lp) = last_push {
-                        if now.duration_since(lp) < min_interval {
-                            continue;
-                        }
+                    // 限速：按绝对时间网格发帧。到点才送，未到点丢弃该帧。
+                    let due = *next_due.get_or_insert(now);
+                    if now < due {
+                        continue;
                     }
                     if let Ok(surface) = frame.Surface() {
                         // BGRA 直出：色彩转换交给 ffmpeg 的 SIMD 路径，
@@ -433,18 +478,22 @@ where
                             stats.luma_avg = content.luma_avg;
                             stats.non_black_ratio = content.non_black_ratio;
                         }
-                        last_push = Some(now);
                         // 干净帧（无光标）缓存供保活重画；发送前一刻合成
                         // 光标 → 光标位置与帧内容时间差最小（拖动不漂移）。
-                        // 探针色块只能画在“本次发送的副本”上，绝不能进干净帧缓存，
+                        // 探针色块只能画在"本次发送的副本"上，绝不能进干净帧缓存，
                         // 否则保活帧会带旧时间戳反复发送，延迟读数虚高。
+                        //
+                        // 控制模式下宿主不画光标（见 SUPPRESS_CURSOR）：
+                        // 接收端画零延迟本地光标，避免"视频光标 + 本地光标"双光标。
+                        let draw_cursor =
+                            include_cursor && !SUPPRESS_CURSOR.load(Ordering::Relaxed);
                         let send: &[u8] = if latency_probe {
                             if cursor_scratch.len() != bgra.len() {
                                 cursor_scratch.clear();
                                 cursor_scratch.resize(bgra.len(), 0);
                             }
                             cursor_scratch.copy_from_slice(&bgra);
-                            if include_cursor {
+                            if draw_cursor {
                                 cursor_painter.blit(
                                     &mut cursor_scratch,
                                     width as usize,
@@ -460,7 +509,7 @@ where
                                 latency_probe::host_ms(),
                             );
                             &cursor_scratch[..]
-                        } else if include_cursor {
+                        } else if draw_cursor {
                             match cursor_painter.render(
                                 &mut cursor_scratch,
                                 &bgra,
@@ -476,6 +525,8 @@ where
                             &bgra[..]
                         };
                         on_frame(send)?;
+                        // 推进网格：以「计划时刻 + 间隔」为下一个槽位，保持恒定节拍。
+                        next_due = Some(advance_due(due, Instant::now(), keepalive_interval));
                         last_bgra = Some(bgra);   // 缓存供静止保活重复送帧
                     }
                 }
@@ -488,17 +539,23 @@ where
                     // 码率几乎不增，但接收端能维持恒定帧率与即时的交互回显。
                     // 自绘光标在保活帧上**按当前位置重画**：画面静止时鼠标
                     // 依然 30fps 流畅移动（WGC 系统合成做不到这一点）。
-                    if let (Some(buf), Some(lp)) = (&last_bgra, last_push) {
-                        if lp.elapsed() >= keepalive_interval {
+                    // 保活与真实帧共用同一个绝对时间网格：到点才补，
+                    // 因此两者交替时发送间隔依然恒定（这是光标匀速移动的前提）。
+                    if let Some(buf) = &last_bgra {
+                        let now = Instant::now();
+                        let due = *next_due.get_or_insert(now);
+                        if now >= due {
                             // 保活帧同样按当前位置重画光标 / 重新打探针时间戳
-                            // （时间戳必须是“现在”，不能是上一帧的）。
+                            // （时间戳必须是"现在"，不能是上一帧的）。
+                            let draw_cursor =
+                                include_cursor && !SUPPRESS_CURSOR.load(Ordering::Relaxed);
                             let send: &[u8] = if latency_probe {
                                 if cursor_scratch.len() != buf.len() {
                                     cursor_scratch.clear();
                                     cursor_scratch.resize(buf.len(), 0);
                                 }
                                 cursor_scratch.copy_from_slice(buf);
-                                if include_cursor {
+                                if draw_cursor {
                                     cursor_painter.blit(
                                         &mut cursor_scratch,
                                         width as usize,
@@ -514,7 +571,7 @@ where
                                     latency_probe::host_ms(),
                                 );
                                 &cursor_scratch[..]
-                            } else if include_cursor {
+                            } else if draw_cursor {
                                 match cursor_painter.render(
                                     &mut cursor_scratch,
                                     buf,
@@ -531,7 +588,8 @@ where
                             };
                             on_frame(send)?;
                             stats.keepalive_frames += 1;
-                            last_push = Some(Instant::now());
+                            next_due =
+                                Some(advance_due(due, Instant::now(), keepalive_interval));
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));

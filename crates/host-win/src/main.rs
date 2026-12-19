@@ -686,6 +686,9 @@ fn main() {
                         for id in hub_pump.poll_disconnected() {
                             println!("[webrtc] 客户端 #{id} 断开，销毁会话");
                             rtc.leave(id);
+                            // 断开后不会再有 stat 自愈，必须立刻恢复宿主光标合成，
+                            // 否则画面里会一直没有光标。
+                            set_remote_control(false, id, "客户端断开");
                         }
                         // 3) 会话 → 浏览器：offer / candidate，**定向**发给所属客户端
                         let mut sigs = Vec::new();
@@ -750,6 +753,18 @@ fn main() {
                                             SignalIn::Ctl(format!(
                                                 "{{\"t\":\"sync-ok\",\"c\":{c},\"hs\":{}}}",
                                                 remote_screen_host_win::latency_probe::host_ms()
+                                            )),
+                                        );
+                                    }
+                                    // 告诉接收端"画面里是否已含宿主光标"：接收端据此决定
+                                    // 是否画本地光标。两者同时存在就是双光标 ——
+                                    // 视频内那个有编码+网络延迟（一直在追赶），本地那个零延迟，
+                                    // 位置不重合 → 接收端观感"光标晃动"。
+                                    if json_str(&text, "t").as_deref() == Some("device") {
+                                        rtc.deliver(
+                                            id,
+                                            SignalIn::Ctl(format!(
+                                                "{{\"t\":\"hostinfo\",\"cursor\":{include_cursor}}}"
                                             )),
                                         );
                                     }
@@ -981,6 +996,21 @@ fn recommend_mode(phys_w: f64, phys_h: f64) -> Option<String> {
     })
 }
 
+/// 更新"是否有客户端处于控制模式"，联动宿主的光标合成开关。
+///
+/// 控制模式下宿主不把光标画进画面，由接收端画零延迟本地光标（避免双光标）。
+/// 只在状态翻转时打印日志，避免 stat 每 3 秒刷屏。
+fn set_remote_control(on: bool, client_id: u64, source: &str) {
+    let prev = remote_screen_host_win::capture::SUPPRESS_CURSOR.swap(on, Ordering::Relaxed);
+    if prev != on {
+        println!(
+            "[ctl] #{client_id} 控制模式{}（来源 {source}）：宿主{}合成光标",
+            if on { "开启" } else { "关闭" },
+            if on { "停止" } else { "恢复" }
+        );
+    }
+}
+
 /// 处理一条 DataChannel 控制消息。
 fn handle_ctl(client_id: u64, text: &str) {
     let t = json_str(text, "t").unwrap_or_default();
@@ -1005,6 +1035,12 @@ fn handle_ctl(client_id: u64, text: &str) {
             let loss = json_num(text, "loss").unwrap_or(0.0);
             let rtt = json_num(text, "rtt").unwrap_or(0.0);
             let jb = json_num(text, "jb").unwrap_or(0.0);
+            // 控制模式自愈：stat 每 3 秒带一次当前控制状态，
+            // 即使之前的 hello-input / ctl-mode 消息丢了也能在 3 秒内纠正，
+            // 不会出现"宿主以为在控制 → 不画光标，接收端也没画"的隐形光标。
+            if let Some(ctl) = json_num(text, "ctl") {
+                set_remote_control(ctl > 0.5, client_id, "stat");
+            }
             // 页面在后台时接收端解码被浏览器暂停，上报的 fps 是冻结值，
             // 必须标注出来，否则会被误判成"链路掉到 2fps"。
             let bg = json_num(text, "bg").unwrap_or(0.0) > 0.5;
@@ -1020,6 +1056,13 @@ fn handle_ctl(client_id: u64, text: &str) {
             println!(
                 "[ctl] #{client_id} 质量：上屏 {fps:.1}fps{note} 丢包 {loss:.2}% RTT {rtt:.0}ms 缓冲 {jb:.0}ms → {advice}"
             );
+        }
+        // 控制模式开启：接收端将改画零延迟本地光标，宿主停止把光标合成进画面
+        // （否则屏幕上出现"视频光标 + 本地光标"两个，且视频那个一直滞后追赶）。
+        "hello-input" => set_remote_control(true, client_id, "hello-input"),
+        "ctl-mode" => {
+            let on = json_bool(text, "on").unwrap_or(false);
+            set_remote_control(on, client_id, "ctl-mode");
         }
         "input" => {
             if !remote_screen_host_win::input::input_enabled() {

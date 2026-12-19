@@ -131,6 +131,11 @@ let ctlQueue = [];          // 非输入消息暂存（有界 8 条），onopen 
 let ctlWarnAt = 0;          // 「通道未就绪」提示节流
 let dcOpenAt = 0;           // dc.onopen 时刻，用于量化握手耗时
 let echoSentAt = 0;         // echo 回环自检发出时刻（测 SCTP 双向连通）
+// 宿主是否已把光标画进画面（由宿主 hostinfo 告知）。
+// 默认 true：宿主默认自绘光标，此时接收端**不能**再画本地光标，否则出现两个光标
+// —— 视频内那个有编码+网络延迟（一直在"追赶"），本地这个零延迟，
+// 两者位置不重合，观感就是"光标在晃动"。
+let hostDrawsCursor = true;
 // 供质量上报使用的最近一次统计值
 let lastFps = 0, lastLossPct = 0, lastRtt = 0, lastJb = 0;
 let statsTimer = null;   // getStats 轮询定时器：重连时必须清理，否则会累积多个
@@ -371,6 +376,9 @@ function buildPeerConnection() {
         inputOn = true;
         if (b) { b.textContent = '停止控制'; b.classList.add('on'); }
         video.classList.add('controlling');
+        // 重连后宿主已按"客户端断开"恢复了光标合成，这里必须重新告知进入控制模式，
+        // 否则会出现"视频光标 + 本地光标"双光标。
+        ctlSend({ t: 'hello-input' });
         L('✓ 已自动恢复控制模式（重连前处于开启状态）');
       }
       flushCtlQueue();
@@ -392,6 +400,20 @@ function buildPeerConnection() {
     };
     ch.onmessage = (ev) => {
       const d = ev.data;
+      // 宿主告知"画面里是否已含光标"：据此决定本地光标开/关，避免双光标
+      if (typeof d === 'string' && d.indexOf('hostinfo') >= 0) {
+        try {
+          const m = JSON.parse(d);
+          hostDrawsCursor = m.cursor !== false;
+          if (hostDrawsCursor) {
+            hideCursor();
+            L('宿主画面已含光标：本地光标关闭（避免双光标晃动）');
+          } else {
+            L('宿主未画光标（--no-cursor）：本地光标启用');
+          }
+        } catch (_) {}
+        return;
+      }
       // echo 回包：通道双向连通的硬证据，同时给出回环延迟
       if (typeof d === 'string' && d.indexOf('echo-ok') >= 0) {
         const ms = echoSentAt ? (performance.now() - echoSentAt).toFixed(0) : '?';
@@ -930,11 +952,15 @@ el('native').addEventListener('click', () => {
 // ---- P2.5 / P2.6 输入回传 ----
 // 默认关闭：点「控制本机」才开启，避免误触控制到主机。
 // 用 Pointer Events 统一处理鼠标与触摸（对两者都适用）。
-// ---- 本地光标：宿主以 --no-cursor 启动时画面不含光标，由这里绘制 ----
-// 位置直接取触点/鼠标位置，不经过编码与网络，所以零延迟、不会随帧率抖动。
+// ---- 本地光标：控制模式下由这里绘制（零延迟，跟手） ----
+// 位置直接取触点/鼠标位置，不经过编码与网络，所以不会随帧率/网络抖动。
+// 宿主在收到控制模式开启后会**停止**把光标合成进画面（hostinfo/ctl-mode 联动），
+// 因此这里画本地光标不会造成双光标。
+// 非控制模式（只在看）不画：此时画面里的光标由宿主合成，反映的是宿主真实鼠标。
 function updateCursor(x, y) {
   const c = el('cursor');
   if (!c) return;
+  if (!inputOn) { c.style.display = 'none'; return; }
   c.style.transform = 'translate(' + (x - 1) + 'px,' + (y - 1) + 'px)';
   c.style.display = 'block';
 }
@@ -958,9 +984,12 @@ el('ctlbtn').addEventListener('click', () => {
   L(inputOn ? '输入回传已开启（触摸/鼠标将控制主机）' : '输入回传已关闭');
   if (inputOn) {
     sendDeviceInfo();
+    // 告知宿主进入控制模式：宿主停止把光标合成进画面，由本页画零延迟本地光标
     ctlSend({ t: 'hello-input' });
   } else {
     hideCursor();
+    // 告知宿主退出控制模式：宿主恢复合成光标（否则画面里会没有光标）
+    ctlSend({ t: 'ctl-mode', on: false });
   }
 });
 
@@ -1132,6 +1161,9 @@ setInterval(() => {
     // 页面是否在后台：后台时浏览器暂停解码，lastFps 会冻结在旧值，
     // 宿主看到固定不变的整数帧率会误判成"链路掉到 2fps"。
     bg: document.hidden ? 1 : 0,
+    // 当前控制状态（自愈用）：hello-input / ctl-mode 丢失时，
+    // 宿主最多 3 秒后据此纠正光标合成开关，不会出现"两边都没画光标"。
+    ctl: inputOn ? 1 : 0,
   });
 }, 3000);
 </script>

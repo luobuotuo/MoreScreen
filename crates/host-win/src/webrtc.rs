@@ -8,7 +8,7 @@
 //! │ WGC 采集 → QSV 编码 → AU  │          │  RTCPeerConnection          │
 //! │        │                  │          │        ▲                    │
 //! │        ▼                  │          │        │ write_sample()     │
-//! │  push_frame() ──sync_ch(2)──▶ frame_rx │        │                    │
+//! │  push_frame() ─FrameQueue(2)─▶ frame_q │        │                    │
 //! │        │                  │          │  TrackLocalStaticSample     │
 //! │  poll_signal() ◀──signal──┼──────────│  on_ice_candidate / gather  │
 //! │        │                  │          │        │                    │
@@ -20,7 +20,7 @@
 //!
 //! # 关键设计
 //!
-//! - **有界通道（容量 2）+ `try_send` 背压**：编码器消费不过来时丢帧保延迟，
+//! - **有界队列（容量 2）+ 丢旧保新背压**：消费不过来时丢最旧帧保延迟，
 //!   与现有 WS 路径语义一致；
 //! - **外部硬编 + 仅 RTP 打包**：`write_sample` 只做 packetization，
 //!   H.264 编码由 QSV 完成（保住 7.57ms 优势）；
@@ -29,7 +29,8 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -231,10 +232,69 @@ pub enum SignalIn {
     Ctl(String),
 }
 
+/// 会话送帧队列：容量固定，**满了丢最旧帧**（保留最新）。
+///
+/// 为什么不用 `sync_channel(2)` + `try_send`：
+/// `try_send` 在通道满时丢弃的是**新**帧，而队列里那两帧旧内容会被继续发出去。
+/// 2026-12-17 实测：采集以 33.2fps 生产、节拍器以 30fps 消费，队列长期满载，
+/// 于是屏幕 fps 恒定 30，但每帧"内容年龄"（发送时刻 − 采集时刻）在 22~68ms
+/// 之间摆动（标准差 9.87ms）——运动看起来忽快忽慢，也就是用户说的"卡顿/晃动"。
+/// 丢旧保新把内容年龄钉在"最多一帧"上，且不会因丢弃位置随机而抖动。
+pub struct FrameQueue {
+    cap: usize,
+    inner: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    closed: AtomicBool,
+    /// 因队列满被丢弃的旧帧数（诊断用）
+    dropped: AtomicU64,
+}
+
+impl FrameQueue {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            cap,
+            inner: Mutex::new(std::collections::VecDeque::with_capacity(cap + 1)),
+            closed: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    /// 入队；满则先丢最旧的一帧。永不阻塞采集线程。
+    fn push(&self, au: Vec<u8>) {
+        let mut q = self.inner.lock().unwrap();
+        while q.len() >= self.cap {
+            q.pop_front();
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        q.push_back(au);
+    }
+
+    /// 取最旧的一帧（节拍器每拍只取一帧，不排空）。
+    fn pop(&self) -> Option<Vec<u8>> {
+        self.inner.lock().unwrap().pop_front()
+    }
+
+    /// 当前队列深度（诊断用：拍频/积压的直接指标）。
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
 /// 单个客户端会话的内部句柄。
 struct SessionHandle {
-    /// 送帧通道（同步线程 → 该会话的 tokio 线程），容量 2，满则丢帧
-    frame_tx: SyncSender<Vec<u8>>,
+    /// 送帧队列（同步线程 → 该会话的 tokio 线程），容量 2，满则丢**旧**帧
+    frame_q: Arc<FrameQueue>,
     /// 信令输入（主线程投递）
     signal_in_tx: tokio::sync::mpsc::Sender<SignalIn>,
 }
@@ -274,7 +334,7 @@ impl WebRtcHub {
             return Ok(()); // 幂等：同一客户端重复登记不重建
         }
         let fps = self.fps;
-        let (frame_tx, frame_rx) = sync_channel::<Vec<u8>>(2);
+        let frame_q = FrameQueue::new(2);
         let (signal_in_tx, signal_in_rx) = tokio::sync::mpsc::channel::<SignalIn>(32);
         // 每个会话有独立的 SignalOut 通道（不带 id），由转发线程补上 id 汇入总通道。
         // 这样 run_once 内部完全不需要感知 client_id，改动面最小。
@@ -296,6 +356,7 @@ impl WebRtcHub {
         // join 的幂等检查会撞上已死 handle（信令投递进黑洞、永不重建），
         // push_frame 也持续向已关通道 try_send。与 leave() 双方互斥 remove，幂等。
         let sessions_map = self.sessions.clone();
+        let frame_q_thread = frame_q.clone();
         thread::Builder::new()
             .name(format!("webrtc-{id}"))
             .spawn(move || {
@@ -313,7 +374,7 @@ impl WebRtcHub {
                 };
                 let mut rx = signal_in_rx;
                 rt.block_on(async move {
-                    if let Err(e) = run_once(fps, &frame_rx, &sess_out_tx, &mut rx).await {
+                    if let Err(e) = run_once(fps, &frame_q_thread, &sess_out_tx, &mut rx).await {
                         let _ = sess_out_tx.send(SignalOut::State(format!("会话错误: {e}")));
                     }
                 });
@@ -324,28 +385,30 @@ impl WebRtcHub {
         self.sessions
             .lock()
             .unwrap()
-            .insert(id, SessionHandle { frame_tx, signal_in_tx });
+            .insert(id, SessionHandle { frame_q, signal_in_tx });
         Ok(())
     }
 
     /// 客户端断开：移除并结束它的会话。其他会话不受影响。
     pub fn leave(&self, id: ClientId) {
         if let Some(s) = self.sessions.lock().unwrap().remove(&id) {
+            // 队列不再有"发送端全部断开"信号，改为显式关闭，
+            // 会话线程在空拍时据此收尾。
+            s.frame_q.close();
             let _ = s.signal_in_tx.blocking_send(SignalIn::Shutdown);
         }
     }
 
     /// 把一帧 H.264 访问单元分发给所有活跃会话。返回成功入队的会话数。
     ///
-    /// 用 `try_send`：某个会话消费不过来时只丢它自己的帧，不阻塞采集线程，
-    /// 也不影响其他会话。
+    /// 入队永不阻塞：队列满时丢**最旧**帧（见 `FrameQueue`），
+    /// 某个会话消费不过来只影响它自己，不影响其他会话。
     pub fn push_frame(&self, au: &[u8]) -> usize {
         let sessions = self.sessions.lock().unwrap();
         let mut ok = 0;
         for s in sessions.values() {
-            if s.frame_tx.try_send(au.to_vec()).is_ok() {
-                ok += 1;
-            }
+            s.frame_q.push(au.to_vec());
+            ok += 1;
         }
         ok
     }
@@ -381,7 +444,7 @@ impl WebRtcHub {
 /// 会话寿命 = 客户端连接寿命，不再有"重建轮次"。
 async fn run_once(
     fps: u32,
-    frame_rx: &Receiver<Vec<u8>>,
+    frame_q: &FrameQueue,
     signal_out_tx: &Sender<SignalOut>,
     signal_in_rx: &mut tokio::sync::mpsc::Receiver<SignalIn>,
 ) -> Result<(), String> {
@@ -588,11 +651,29 @@ async fn run_once(
     //      只能用这种系统性机制解释。
     // 节拍对齐后：帧间隔恒等于 min_interval，duration 也恒等于 min_interval，
     // 时间戳与真实到达严格同步；上游积压时取"最新一帧"（丢旧保新，延迟优先）。
+    //
+    // 2026-12-18 补充实测：节拍器与采集网格是两套独立时钟，会产生约 1 次/秒的空拍；
+    // 但把发送改成"帧到达驱动"（含加最小间隔整形的变体）后，回环接收端实测更差
+    // （上屏 43.8~49.5fps、间隔标准差 34~52%、抖动缓冲 10~25ms），
+    // 对比本版本 53.8fps / 29% / 13ms。**保留节拍器方案**。
     let fps = fps.max(1) as u64;
     let ts_step = 90000 / fps; // RTP 时间戳增量（90kHz / fps）
     let mut packet_ts: u32 = 0;
     let min_interval = Duration::from_micros(1_000_000 / fps);
     let mut sent: u64 = 0;
+    // 真实节拍埋点（2026-12-18）：探针里的节拍器是**模拟**的，实测接收端
+    // 上屏间隔标准差 48%（对照组 12%），说明真实链路有模拟测不到的不均。
+    // 这里记录真实节拍间隔 / write_sample 耗时 / 空拍 / 队列深度，
+    // 用来判定不均发生在「节拍器本身」还是「RTP 栈内部」。
+    let mut last_tick_at: Option<std::time::Instant> = None;
+    let mut iv_sum = 0f64;
+    let mut iv_n = 0u64;
+    let mut iv_max = 0f64;
+    let mut ws_sum = 0f64;
+    let mut ws_max = 0f64;
+    let mut empty_ticks = 0u64;
+    let mut depth_sum = 0u64;
+    let mut depth_n = 0u64;
     let mut ticker = tokio::time::interval(min_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut diag_ticker = tokio::time::interval(Duration::from_secs(3));
@@ -701,13 +782,34 @@ async fn run_once(
                 } else {
                     failed_since = None;
                 }
+                // 真实节拍埋点（见上方声明）。
+                let tick_at = std::time::Instant::now();
+                if let Some(prev) = last_tick_at {
+                    let iv = tick_at.duration_since(prev).as_secs_f64() * 1000.0;
+                    iv_sum += iv;
+                    iv_n += 1;
+                    iv_max = iv_max.max(iv);
+                }
+                last_tick_at = Some(tick_at);
+                let depth = frame_q.len();
+                depth_sum += depth as u64;
+                depth_n += 1;
+                if depth == 0 {
+                    empty_ticks += 1;
+                }
                 // 每拍只取一帧，不排空队列：
                 // 排空会制造"0 帧/2 帧"的 micro-burst，节拍器看似 50ms 均匀，
                 // 实际取帧节奏在 0ms 和 100ms 之间跳，浏览器 jitterBuffer 因此
-                // 判定"迟到 120ms"并持续丢帧。队列容量 2 本身就会丢旧保新，
-                // 这里只需要消费一帧，让背压自然生效。
-                match frame_rx.try_recv() {
-                    Ok(au) => {
+                // 判定"迟到 120ms"并持续丢帧。队列满时由 push 侧丢**最旧**帧
+                // （见 FrameQueue），这里只需要消费一帧。
+                //
+                // 2026-12-18 实测：曾把这里改成"帧到达驱动 + 最小间隔整形"，
+                // 回环接收端实测反而更差（上屏 43.8fps / 间隔标准差 52.6% /
+                // 11 次 >50ms 空洞，对比本版本 53.8fps / 29% / 0 次），
+                // 已回退。空拍（约 1 次/秒）在 60fps 下表现为 33ms 缺口，
+                // 远小于整形带来的节奏损失。
+                match frame_q.pop() {
+                    Some(au) => {
                         let sample = webrtc::media::Sample {
                             data: Bytes::from(au),
                             timestamp: std::time::SystemTime::now(),
@@ -717,7 +819,12 @@ async fn run_once(
                             prev_padding_packets: 0,
                         };
                         packet_ts = packet_ts.wrapping_add(ts_step as u32);
-                        match track.write_sample(&sample).await {
+                        let ws0 = std::time::Instant::now();
+                        let ws_res = track.write_sample(&sample).await;
+                        let ws_ms = ws0.elapsed().as_secs_f64() * 1000.0;
+                        ws_sum += ws_ms;
+                        ws_max = ws_max.max(ws_ms);
+                        match ws_res {
                             Ok(()) => {
                                 sent += 1;
                                 if sent == 1 {
@@ -737,12 +844,13 @@ async fn run_once(
                             }
                         }
                     }
-                    Err(TryRecvError::Empty) => {
+                    None => {
                         // 无帧可发：上游供给不足。tick 照走，不补帧。
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        let _ = pc.close().await;
-                        return Ok(());
+                        // 队列被显式关闭（会话已从 Hub 摘除）时收尾。
+                        if frame_q.is_closed() {
+                            let _ = pc.close().await;
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -750,11 +858,27 @@ async fn run_once(
             // 5c. 诊断：3 秒一次
             _ = diag_ticker.tick() => {
                 let _ = signal_out_tx.send(SignalOut::State(format!(
-                    "诊断 conn={:?} ice={:?} 已写入 {sent} 帧（节拍 {} ms）",
+                    "诊断 conn={:?} ice={:?} 已写入 {sent} 帧（节拍 {} ms，队列丢弃旧帧 {}）",
                     pc.connection_state(),
                     pc.ice_connection_state(),
-                    min_interval.as_millis()
+                    min_interval.as_millis(),
+                    frame_q.dropped()
                 )));
+                // 真实节拍埋点（每 3 秒输出并清零，便于与接收端上屏统计对齐）。
+                let iv_mean = if iv_n > 0 { iv_sum / iv_n as f64 } else { 0.0 };
+                let ws_mean = if iv_n > 0 { ws_sum / iv_n as f64 } else { 0.0 };
+                let depth_mean = if depth_n > 0 { depth_sum as f64 / depth_n as f64 } else { 0.0 };
+                let _ = signal_out_tx.send(SignalOut::State(format!(
+                    "节拍实测 拍数 {iv_n} 间隔均值 {iv_mean:.2}ms 最大 {iv_max:.2}ms | write_sample 均值 {ws_mean:.2}ms 最大 {ws_max:.2}ms | 空拍 {empty_ticks} | 队列深度均值 {depth_mean:.2}"
+                )));
+                iv_sum = 0.0;
+                iv_n = 0;
+                iv_max = 0.0;
+                ws_sum = 0.0;
+                ws_max = 0.0;
+                empty_ticks = 0;
+                depth_sum = 0;
+                depth_n = 0;
             }
         }
     }
