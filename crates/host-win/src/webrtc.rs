@@ -682,6 +682,12 @@ async fn run_once(
     // 僵尸会话回收计时：首次观察到 conn=Failed 的时刻。
     // 恢复到非 Failed 即清零；持续超过 10s 则关闭会话。
     let mut failed_since: Option<std::time::Instant> = None;
+    // 连接状态门控（2026-12-24）：只在 Connected 时取帧发送。
+    let mut last_conn_state: Option<RTCPeerConnectionState> = None;
+    let mut skipped_not_connected: u64 = 0;
+    // write_sample 异常计数：超时（>200ms）与慢写（>100ms）
+    let mut ws_timeouts: u64 = 0;
+    let mut ws_slow: u64 = 0;
 
     loop {
         tokio::select! {
@@ -782,6 +788,37 @@ async fn run_once(
                 } else {
                     failed_since = None;
                 }
+                // ---- 连接状态门控（2026-12-24）----
+                // 24h 长稳里出现过一次 write_sample 阻塞 **10117ms**：队列丢旧帧瞬间
+                // 从 3 涨到 608，随后 ICE Disconnected → Failed，10 秒后被当作僵尸回收。
+                // 根因：连接挂起时仍持续往 RTP 栈灌帧，socket 发送缓冲写满后
+                // write_sample 一直等可写，把整个 select 循环（含信令处理与诊断）
+                // 一起卡死 —— 这类窗口正是"画面卡住 + 光标不动"的高发区。
+                // 连接非 Connected 时帧本来就送不出去，直接不取不送：
+                // 既不会堵住循环，也不浪费编码产物。
+                let conn_state = pc.connection_state();
+                if conn_state != RTCPeerConnectionState::Connected {
+                    if last_conn_state != Some(conn_state) {
+                        last_conn_state = Some(conn_state);
+                        let _ = signal_out_tx.send(SignalOut::State(format!(
+                            "连接状态 {conn_state:?}：暂停送帧（已跳过 {skipped_not_connected} 拍）"
+                        )));
+                    }
+                    skipped_not_connected += 1;
+                    if frame_q.is_closed() {
+                        let _ = pc.close().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if last_conn_state != Some(conn_state) {
+                    last_conn_state = Some(conn_state);
+                    // 恢复送帧：清掉节拍基准，避免把"暂停期间的那一段"算成一次超长间隔
+                    last_tick_at = None;
+                    let _ = signal_out_tx.send(SignalOut::State(format!(
+                        "连接状态 {conn_state:?}：恢复送帧（已跳过 {skipped_not_connected} 拍）"
+                    )));
+                }
                 // 真实节拍埋点（见上方声明）。
                 let tick_at = std::time::Instant::now();
                 if let Some(prev) = last_tick_at {
@@ -820,12 +857,25 @@ async fn run_once(
                         };
                         packet_ts = packet_ts.wrapping_add(ts_step as u32);
                         let ws0 = std::time::Instant::now();
-                        let ws_res = track.write_sample(&sample).await;
+                        // **200ms 超时保护（2026-12-24）**：write_sample 会一直等到
+                        // socket 可写；连接挂起时它能阻塞 10 秒级，把整个 select 循环
+                        // （信令、诊断、僵尸回收）一起拖死。超时后丢弃这一帧继续走节拍，
+                        // 丢一帧远好过整条会话停摆。
+                        // 取消安全性：write_sample 内部只是逐包送进 RTP 栈，
+                        // 中途 drop future 只会丢包（接收端可 NACK / 等下一个关键帧），不会死锁。
+                        let ws_res = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            track.write_sample(&sample),
+                        )
+                        .await;
                         let ws_ms = ws0.elapsed().as_secs_f64() * 1000.0;
                         ws_sum += ws_ms;
                         ws_max = ws_max.max(ws_ms);
+                        if ws_ms > 100.0 {
+                            ws_slow += 1;
+                        }
                         match ws_res {
-                            Ok(()) => {
+                            Ok(Ok(())) => {
                                 sent += 1;
                                 if sent == 1 {
                                     let _ = signal_out_tx.send(SignalOut::State(format!(
@@ -838,9 +888,17 @@ async fn run_once(
                                     )));
                                 }
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 let _ = signal_out_tx
                                     .send(SignalOut::State(format!("write_sample: {e}")));
+                            }
+                            Err(_) => {
+                                ws_timeouts += 1;
+                                let _ = signal_out_tx.send(SignalOut::State(format!(
+                                    "⚠ write_sample 超时（>200ms，实际 {ws_ms:.0}ms）conn={:?} ice={:?}，累计 {ws_timeouts} 次",
+                                    pc.connection_state(),
+                                    pc.ice_connection_state()
+                                )));
                             }
                         }
                     }
@@ -869,7 +927,7 @@ async fn run_once(
                 let ws_mean = if iv_n > 0 { ws_sum / iv_n as f64 } else { 0.0 };
                 let depth_mean = if depth_n > 0 { depth_sum as f64 / depth_n as f64 } else { 0.0 };
                 let _ = signal_out_tx.send(SignalOut::State(format!(
-                    "节拍实测 拍数 {iv_n} 间隔均值 {iv_mean:.2}ms 最大 {iv_max:.2}ms | write_sample 均值 {ws_mean:.2}ms 最大 {ws_max:.2}ms | 空拍 {empty_ticks} | 队列深度均值 {depth_mean:.2}"
+                    "节拍实测 拍数 {iv_n} 间隔均值 {iv_mean:.2}ms 最大 {iv_max:.2}ms | write_sample 均值 {ws_mean:.2}ms 最大 {ws_max:.2}ms | 空拍 {empty_ticks} | 队列深度均值 {depth_mean:.2} | 慢写(>100ms) {ws_slow} 超时 {ws_timeouts} | 未连接跳过 {skipped_not_connected}"
                 )));
                 iv_sum = 0.0;
                 iv_n = 0;
