@@ -786,6 +786,10 @@ fn main() {
             let mut enc2 = enc;
             let mut au_count: u64 = 0;
             let mut dropped: u64 = 0;
+            // 码率兜底（2026-12-24）：`-max_qp_p 30` 等于放弃码率上限，
+            // 实测无帧间冗余内容会顶到 33Mbps；编码器侧参数（max_frame_size_i 等）
+            // 实测不生效，因此唯一的硬约束是"编码前抽帧"。见 rate_guard.rs。
+            let mut guard = remote_screen_host_win::rate_guard::RateGuard::new(bitrate);
 
             let res = remote_screen_host_win::capture::capture_stream(
                 target.bounds.x,
@@ -797,12 +801,23 @@ fn main() {
                 include_cursor,
                 latency_probe,
                 |bgra| {
-                    let queued = enc2.push_frame(bgra)?;
-                    if !queued {
-                        dropped += 1;
+                    // 抽帧只影响"送不送进编码器"：采集的绝对时间网格不受影响，
+                    // WebRTC 节拍器照走，只是空拍变多 → 帧率下降、码率可控。
+                    if guard.should_encode() {
+                        let queued = enc2.push_frame(bgra)?;
+                        if !queued {
+                            dropped += 1;
+                        }
                     }
+                    // 无论这一帧是否送入，都必须收一次编码器输出：
+                    // 之前送进去的帧的访问单元可能还在管道里等着。
                     let chunks = enc2.read_chunks()?;
                     for c in chunks {
+                        if let Some(ev) = guard.observe(c.data.len()) {
+                            if !ev.is_empty() {
+                                println!("[码率] {ev}");
+                            }
+                        }
                         // 编码只做一次，分发给所有活跃会话（各会话独立打包成 RTP）
                         rtc.push_frame(&c.data);
                         au_count += 1;
@@ -825,6 +840,7 @@ fn main() {
                 Err(e) => eprintln!("采集失败: {e}"),
             }
             println!("访问单元数: {au_count}   背压丢帧: {dropped}");
+            println!("{}", guard.summary());
         }
         "capture-probe" => {
             // 采集探测：抓取指定显示器若干秒，输出帧率与内容尺寸
