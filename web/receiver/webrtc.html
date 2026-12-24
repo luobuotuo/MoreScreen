@@ -387,7 +387,7 @@ function buildPeerConnection() {
       echoSentAt = performance.now();
       ctlSend({ t: 'echo' });
       e2eSamples = [];    // 新会话：旧样本作废
-      startClockSync();   // 端到端延迟测量：估算两端时钟偏移
+      startClockSync(true);   // 新会话必须重标定（宿主可能重启过，host_ms 基准变了）
     };
     ch.onopen = onOpen;
     // 竞态兜底：若 ondatachannel 事件派发晚于 SCTP 流 open，onopen 事件已错过，
@@ -512,20 +512,45 @@ function buildPeerConnection() {
   // 往返（sync / sync-ok，取最小 RTT 样本）估算两端时钟偏移，得到：
   //   玻璃到玻璃延迟 = 上屏时刻 - 宿主发送时刻 - 时钟偏移
   // 未开启探针时读不到标志位，显示「未开启」，不会被画面内容误导。
+  // 2026-12-24 修复（读数失效：d=32755ms「超窗口」）：
+  //   ① 时间基：优先用 expectedDisplayTime，但它必须与 performance.now() 同基；
+  //      不一致（华为平板实测怀疑）时改用回调时刻，否则算出的延迟毫无意义。
+  //   ② 取模方向：原来对负数直接 +MOD，负延迟被显示成 32755ms。改为有符号取模，
+  //      负值是「偏移估计偏低」的证据，单独统计并做下限校正。
+  //   ③ 偏移估计：单轮 5 次、最小 RTT 仍会被下行拥塞系统性拉偏（视频占满下行，
+  //      回程的 sync-ok 排队，回程慢 → 偏移偏低 → 延迟偏小甚至为负）。
+  //      改为跨轮次保留最近 24 个样本做时钟滤波（始终取最小 RTT），并每 20 秒补测。
   const E2E_BLOCK = 32, E2E_GAP = 8, E2E_BITS = 16, E2E_W = 640, E2E_H = 32;
   const E2E_MOD = 32768, E2E_FLAG = 0x8000;
+  const E2E_MIN_MS = 3, E2E_MAX_MS = 800;   // 物理下限 / 有效窗口上限
   let e2eCanvas = null, e2eCtx = null;
-  let clockOffset = null;        // host_ms - local performance.now 偏移
+  let clockOffset = null;        // host_ms - local performance.now 偏移（未含下限校正）
   let bestSyncRtt = Infinity;    // 最小 RTT 样本（offset 误差 ±rtt/2）
   let e2eSamples = [];           // 最近 240 个延迟样本（ms）
   let e2eUnsupported = false;
-  let syncOkAt = 0;              // 最后一次 sync 成功时刻（用于 60 秒刷新）
+  let syncOkAt = 0;              // 最后一次 sync 成功时刻
   let syncNextAt = 0;            // 下次允许发起 sync 的时刻
+  let syncWin = [];              // 时钟滤波窗口：最近 24 个 {rtt, off}
+  let offsetFix = 0;             // 偏移下限校正量（ms，恒 ≥0，只增不减）
+  let shortWin = [];             // 近期「延迟低于物理下限」的缺口样本
+  let edtBad = false;            // expectedDisplayTime 时间基不可信
+  let edtOk = 0, edtBadN = 0;    // edt 时间基一致性统计（越界占比 >30% 才判不可信）
+  let edtLeadSum = 0, edtLeadN = 0;   // 合成器提前量（edt - 回调时刻）统计
+  let e2eNeg = 0, e2eOut = 0;    // 诊断计数：负延迟样本 / 超窗口样本
+  let e2eLogAt = 0;              // 汇总日志节流
 
-  function startClockSync() {
-    // 5 次往返，取最小 RTT 的那次算偏移（排队抖动最小）。
-    // 不清 e2eSamples：60 秒例行刷新时保留已有样本。
-    bestSyncRtt = Infinity;
+  function startClockSync(reset) {
+    // reset=true：换了会话（宿主可能重启过，host_ms 基准变了），清空滤波窗口。
+    // reset=false：例行补测，保留窗口继续做最小 RTT 滤波。
+    if (reset) {
+      syncWin = [];
+      clockOffset = null;
+      bestSyncRtt = Infinity;
+      offsetFix = 0;
+      shortWin = [];
+      e2eNeg = 0;
+      e2eOut = 0;
+    }
     let n = 0;
     const tick = () => {
       if (!dc || dc.readyState !== 'open' || n >= 5) return;
@@ -541,12 +566,18 @@ function buildPeerConnection() {
     const c = Number(msg.c), hs = Number(msg.hs);
     if (!isFinite(c) || !isFinite(hs)) return;
     const rtt = performance.now() - c;
-    if (rtt < 0 || rtt > 2000) return;
-    if (rtt <= bestSyncRtt) {
-      bestSyncRtt = rtt;
-      clockOffset = hs - (c + rtt / 2);
-      syncOkAt = Date.now();
+    // 500ms 以上的往返说明链路拥塞：此时回程排队远超去程，偏移估计不可信，直接丢弃。
+    if (rtt < 0 || rtt > 500) return;
+    syncWin.push({ rtt: rtt, off: hs - (c + rtt / 2) });
+    if (syncWin.length > 24) syncWin.shift();
+    // 时钟滤波：始终取窗口内最小 RTT 的样本（排队不对称最小，偏移最接近真值）。
+    let best = syncWin[0];
+    for (let i = 1; i < syncWin.length; i++) {
+      if (syncWin[i].rtt < best.rtt) best = syncWin[i];
     }
+    bestSyncRtt = best.rtt;
+    clockOffset = best.off;
+    syncOkAt = Date.now();
   }
 
   function readE2eBits() {
@@ -593,22 +624,67 @@ function buildPeerConnection() {
         const v = readE2eBits();
         if (v !== null && (v & E2E_FLAG)) {
           const tSend = v & (E2E_MOD - 1);
-          // 上屏时刻优先用 expectedDisplayTime（合成器预期显示时刻，比
-          // rVFC 回调时刻更接近真实玻璃时刻）
-          const showAt = (meta && meta.expectedDisplayTime) || now;
+          // 上屏时刻：优先用 expectedDisplayTime（合成器预期显示时刻，比 rVFC
+          // 回调时刻更接近真实玻璃时刻），但**必须先验证它与 performance.now()
+          // 处在同一时间基**——clockOffset 是用 performance.now() 标定的，
+          // 时间基不一致会直接算出无意义的延迟。
+          const tLocal = performance.now();
+          let showAt = tLocal;
+          const edt = meta && meta.expectedDisplayTime;
+          if (typeof edt === 'number' && isFinite(edt) && !edtBad) {
+            const lead = edt - tLocal;
+            // 允许 -100~250ms：回调晚于预期显示时刻是正常的（合成器繁忙时 edt 已过去）。
+            // 只有**持续**越界才判定时间基不一致——单次越界不能一票否决。
+            if (lead >= -100 && lead <= 250) {
+              edtOk++;
+              showAt = edt;
+              edtLeadSum += lead;
+              edtLeadN++;
+            } else {
+              edtBadN++;
+              const total = edtOk + edtBadN;
+              if (total >= 20 && edtBadN / total > 0.3) {
+                edtBad = true;
+                L('[e2e] expectedDisplayTime 超过 30% 的样本与 performance.now() 不在同一时间基（最近差 '
+                  + lead.toFixed(0) + 'ms），改用回调时刻', 'warn');
+              }
+            }
+          }
           // clockOffset = 宿主时间 - 本地时间（hs - c - rtt/2），
-          // 因此本地时刻换算到宿主时间轴是 showAt + offset（2026-11-22 修正：
-          // 原实现写成 showAt - offset，差 2×offset → d 取模后随机落窗口外）。
-          let d = (showAt + clockOffset - tSend) % E2E_MOD;
-          if (d < 0) d += E2E_MOD;
-          // 有效窗口 3~800ms；探针未开/色块被光标遮挡 → 落到窗口外被丢弃
-          if (d >= 3 && d <= 800) {
+          // 因此本地时刻换算到宿主时间轴是 showAt + offset。
+          // 用**有符号**取模：负值不是「超窗口」，而是偏移被低估的证据。
+          let d = (showAt + clockOffset + offsetFix - tSend) % E2E_MOD;
+          if (d > E2E_MOD / 2) d -= E2E_MOD;
+          else if (d < -E2E_MOD / 2) d += E2E_MOD;
+          if (d >= E2E_MIN_MS && d <= E2E_MAX_MS) {
             e2eSamples.push(d);
             if (e2eSamples.length > 240) e2eSamples.shift();
-          } else if (now - lastDiag > 2000) {
-            lastDiag = now;
-            L('[e2e] 时间戳有效但延迟超窗口：d=' + d.toFixed(0)
-              + 'ms（offset=' + clockOffset.toFixed(0) + '）', 'warn');
+          } else if (d < E2E_MIN_MS) {
+            // 延迟低于物理下限 → 偏移估计偏低。典型成因：下行被视频占满，
+            // sync-ok 回程排队，往返不对称把 offset 拉低。
+            // 只做**可证明**的校正（把延迟抬到物理下限），绝不向下调，
+            // 因此不会把真实延迟报小。
+            e2eNeg++;
+            shortWin.push(E2E_MIN_MS - d);
+            if (shortWin.length > 40) shortWin.shift();
+            if (shortWin.length >= 20) {
+              const s = shortWin.slice().sort((a, b) => a - b);
+              const need = s[Math.floor(s.length * 0.9)];   // 抗单点异常
+              if (need > offsetFix) {
+                const add = need - offsetFix;
+                offsetFix = need;
+                L('[e2e] 偏移偏低已校正 +' + add.toFixed(0) + 'ms（累计 '
+                  + offsetFix.toFixed(0) + 'ms；往返不对称所致）', 'warn');
+              }
+              shortWin = [];
+            }
+          } else {
+            e2eOut++;
+            if (now - lastDiag > 2000) {
+              lastDiag = now;
+              L('[e2e] 延迟超窗口：d=' + d.toFixed(0) + 'ms（offset='
+                + (clockOffset + offsetFix).toFixed(0) + '）', 'warn');
+            }
           }
         } else if (now - lastDiag > 2000) {
           // 读不到探针标志位：多半是 canvas 取到黑帧（鸿蒙浏览器 video→canvas 兼容性）
@@ -628,14 +704,39 @@ function buildPeerConnection() {
     return a[Math.min(a.length - 1, Math.floor(a.length * p))];
   }
 
+  // 无偏移误差的抖动指标：p95 − p10。偏移估计有偏也不影响它（常数项相消）。
+  function e2eSpread() {
+    if (e2eSamples.length < 8) return null;
+    const a = e2eSamples.slice().sort((x, y) => x - y);
+    return a[Math.floor(a.length * 0.95)] - a[Math.floor(a.length * 0.10)];
+  }
+
   function updateE2eDisplay() {
     const e = el('e2e');
     if (!e) return;
     const p50 = e2ePercentile(0.5), p95 = e2ePercentile(0.95);
     if (p50 !== null) {
+      const sp = e2eSpread();
       e.textContent = p50.toFixed(0) + ' / ' + p95.toFixed(0) + ' ms';
-      e.title = 'p50 / p95（样本 ' + e2eSamples.length + '，时钟偏移误差 ±'
-        + (bestSyncRtt === Infinity ? '?' : (bestSyncRtt / 2).toFixed(1)) + 'ms）';
+      e.title = 'p50 / p95（样本 ' + e2eSamples.length
+        + '，时钟偏移误差 ±' + (bestSyncRtt === Infinity ? '?' : (bestSyncRtt / 2).toFixed(1)) + 'ms'
+        + '，下限校正 ' + offsetFix.toFixed(0) + 'ms'
+        + (sp === null ? '' : '，无偏移误差的抖动 p95−p10 = ' + sp.toFixed(0) + 'ms')
+        + '，负样本 ' + e2eNeg + ' / 超窗 ' + e2eOut + '）';
+      // 每 10 秒汇总一行：真机排障时只看这一行就够
+      const nowMs = Date.now();
+      if (nowMs - e2eLogAt > 10000) {
+        e2eLogAt = nowMs;
+        L('[e2e] p50 ' + p50.toFixed(0) + 'ms p95 ' + p95.toFixed(0) + 'ms'
+          + (sp === null ? '' : ' 抖动 ' + sp.toFixed(0) + 'ms')
+          + ' | 样本 ' + e2eSamples.length
+          + ' | RTT ' + (bestSyncRtt === Infinity ? '?' : bestSyncRtt.toFixed(0)) + 'ms'
+          + ' | 校正 ' + offsetFix.toFixed(0) + 'ms'
+          + ' | 负 ' + e2eNeg + ' 超窗 ' + e2eOut
+          + (edtLeadN ? ' | 合成提前 ' + (edtLeadSum / edtLeadN).toFixed(0) + 'ms' : '')
+          + ' | edt ' + edtOk + '/' + (edtOk + edtBadN)
+          + (edtBad ? '（时间基不可信）' : ''));
+      }
     } else if (e2eUnsupported) {
       e.textContent = '不支持';
     } else if (clockOffset === null) {
@@ -699,15 +800,16 @@ function buildPeerConnection() {
       lastJb = jbDelay * 1000 / jbCount;
       el('jb').textContent = lastJb.toFixed(0) + ' ms';
     }
-    // 时钟同步补试/刷新：弱网下首轮 5 次可能全丢；成功后每 60 秒刷新一次
-    // （RTT 变化时保持 offset 精度）。
+    // 时钟同步补试/刷新：弱网下首轮 5 次可能全丢；成功后每 20 秒补测一轮
+    // （窗口内保留最近 24 个样本，始终取最小 RTT —— 链路越拥塞越要持续补测，
+    //   否则一次拥塞期的样本会把偏移长期钉在偏低的位置）。
     if (dc && dc.readyState === 'open' && Date.now() >= syncNextAt) {
       if (clockOffset === null) {
         syncNextAt = Date.now() + 5000;   // 未成功：5 秒后重试
-        startClockSync();
-      } else if (!syncOkAt || Date.now() - syncOkAt > 60000) {
-        syncNextAt = Date.now() + 60000;  // 成功：60 秒刷新
-        startClockSync();
+        startClockSync(false);
+      } else if (!syncOkAt || Date.now() - syncOkAt > 20000) {
+        syncNextAt = Date.now() + 20000;  // 成功：20 秒补测
+        startClockSync(false);
       }
     }
     // 玻璃到玻璃延迟（需宿主 --latency-probe；未开启显示「未开启」）
